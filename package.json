@@ -1,0 +1,13 @@
+{
+  "name": "carousell-watcher",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Fetches newest Carousell MY listings through a real Chrome (passes Cloudflare) and exposes them over HTTP for n8n",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.49.0"
+  }
+}

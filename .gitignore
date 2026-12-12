@@ -1,0 +1,11 @@
+# ติดตั้งใหม่ได้ด้วย npm install
+node_modules/
+
+# ข้อมูลในเครื่อง (cookie ของ Chrome, ประวัติสินค้า, log)
+chrome-profile/
+data/
+*.log
+
+# workflow ที่มี Webhook URL จริง ห้ามขึ้น git
+n8n-workflow.local.json
+.env
