@@ -1,0 +1,184 @@
+{
+  "name": "Carousell MY – new listings → Discord",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      },
+      "id": "a1f0c001-0000-4000-8000-000000000001",
+      "name": "Every 10 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ====== EDIT HERE ======\n// n8n on this PC (npx n8n)      -> http://127.0.0.1:3939\n// n8n in Docker Desktop         -> http://host.docker.internal:3939  (and start the watcher with -Docker)\nconst WATCHER = 'http://127.0.0.1:3939';\n\n// q = search keyword / brand. Optional: maxPrice, minPrice (RM), strict: 1 = title must contain q\nconst brands = [\n  { q: 'Quiksilver' },\n  { q: 'Quicksilver' }, // common misspelling\n  { q: 'Billabong' },\n  { q: 'Oakley' },\n  { q: \"O'Neill\" },\n  { q: 'Oneill' },   // without apostrophe finds different listings\n];\n// =======================\n\nreturn brands.map(b => {\n  const params = Object.entries(b)\n    .filter(([, v]) => v !== undefined && v !== null && v !== '')\n    .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(String(v)))\n    .join('&');\n  return { json: { brand: b.q, url: `${WATCHER}/new?${params}`, watcher: WATCHER } };\n});"
+      },
+      "id": "a1f0c001-0000-4000-8000-000000000002",
+      "name": "Brands",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "options": {
+          "timeout": 300000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 0
+            }
+          }
+        }
+      },
+      "id": "a1f0c001-0000-4000-8000-000000000003",
+      "name": "Fetch new listings",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const MAX_PER_BRAND = 15;               // avoid flooding the channel\nconst COLOR = 0xD2232A;                 // Carousell red\nconst ERROR_REMINDER_MS = 3 * 3600e3;   // while still failing, remind at most every 3 h\nconst cut = (s, n) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; };\nconst brands = $('Brands').all();\nconst WATCHER = brands[0]?.json.watcher || 'http://127.0.0.1:3939';\n// \"Mark as alerted\" calls ackUrl after Discord accepted the message; until then the watcher\n// keeps returning the listing, so a failed send is retried on the next run.\nconst ackUrl = (q, ids) => ids.length ? `${WATCHER}/ack?q=${encodeURIComponent(q)}&ids=${ids.join(',')}` : `${WATCHER}/health`;\nconst out = [];\nconst sent = new Set(); // one listing can match several brands in the same run — alert once\nconst errors = [];\n\n$input.all().forEach((item, i) => {\n  const r = item.json;\n  const brand = r.query || brands[i]?.json.brand || '?';\n  if (r.error || !Array.isArray(r.newItems)) {\n    const msg = typeof r.error === 'object' ? (r.error.message || JSON.stringify(r.error)) : (r.error || 'unexpected response');\n    errors.push(`• **${brand}**: ${cut(msg, 300)}`);\n    return;\n  }\n  const items = r.newItems.filter(it => { const k = it.id || it.url; if (sent.has(k)) return false; sent.add(k); return true; });\n  items.slice(0, MAX_PER_BRAND).forEach(it => {\n    const fields = [\n      { name: 'ราคา', value: it.price || '-', inline: true },\n      it.condition && { name: 'สภาพ', value: cut(it.condition, 1024), inline: true },\n      it.seller && { name: 'ผู้ขาย', value: cut(it.seller, 1024), inline: true },\n    ].filter(Boolean);\n    const embed = {\n      title: cut(it.title || 'New listing', 256),\n      url: it.url,\n      color: COLOR,\n      fields,\n      footer: { text: `🆕 ${brand}${it.timeAgo ? ' · ' + it.timeAgo : ''}` },\n      timestamp: new Date().toISOString(),\n    };\n    if (it.image) embed.image = { url: it.image };\n    out.push({ json: { payload: { username: 'Carousell MY', embeds: [embed] }, ackUrl: ackUrl(brand, [it.id]) } });\n  });\n  if (items.length > MAX_PER_BRAND) {\n    const rest = items.slice(MAX_PER_BRAND);\n    out.push({ json: {\n      payload: { username: 'Carousell MY', content: `ℹ️ **${brand}**: มีสินค้าใหม่อีก ${rest.length} ชิ้น → https://www.carousell.com.my/search/${encodeURIComponent(brand)}?sort_by=3` },\n      ackUrl: ackUrl(brand, rest.map(it => it.id)),\n    } });\n  }\n});\n\n// Errors: one combined message when the problem starts, a reminder every few hours,\n// and one message when it is fixed — instead of one message per brand every 10 minutes.\n// (Workflow static data is kept only for runs started by the schedule, not manual test runs.)\nconst st = $getWorkflowStaticData('global');\nconst now = Date.now();\nif (errors.length) {\n  if (!st.errorSince || now - (st.lastErrorNotice || 0) >= ERROR_REMINDER_MS) {\n    const head = st.errorSince\n      ? `⚠️ **Carousell watcher ยังมีปัญหาอยู่** (ตั้งแต่ ${new Date(st.errorSince).toLocaleString('en-GB', { timeZone: 'Asia/Kuala_Lumpur' })})`\n      : '⚠️ **Carousell watcher มีปัญหา**';\n    out.unshift({ json: { payload: { username: 'Carousell MY', content: cut(`${head}\\n${errors.join('\\n')}`, 2000) }, ackUrl: ackUrl('', []) } });\n    st.lastErrorNotice = now;\n  }\n  st.errorSince = st.errorSince || now;\n} else if (st.errorSince) {\n  out.unshift({ json: { payload: { username: 'Carousell MY', content: '✅ **Carousell watcher กลับมาทำงานปกติแล้ว**' }, ackUrl: ackUrl('', []) } });\n  delete st.errorSince;\n  delete st.lastErrorNotice;\n}\n\nreturn out;\n"
+      },
+      "id": "a1f0c001-0000-4000-8000-000000000004",
+      "name": "Build messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "YOUR_DISCORD_WEBHOOK_URL",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.payload) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 700
+            }
+          }
+        }
+      },
+      "id": "a1f0c001-0000-4000-8000-000000000005",
+      "name": "Send to Discord",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Build messages').item.json.ackUrl }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "a7c1d2e3-0000-4000-8000-00000000ack1",
+      "name": "Mark as alerted",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        300
+      ],
+      "onError": "continueRegularOutput",
+      "notes": "Tells the watcher these listings reached Discord. Listings that failed to send are returned again on the next run."
+    }
+  ],
+  "connections": {
+    "Every 10 minutes": {
+      "main": [
+        [
+          {
+            "node": "Brands",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Brands": {
+      "main": [
+        [
+          {
+            "node": "Fetch new listings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch new listings": {
+      "main": [
+        [
+          {
+            "node": "Build messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build messages": {
+      "main": [
+        [
+          {
+            "node": "Send to Discord",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send to Discord": {
+      "main": [
+        [
+          {
+            "node": "Mark as alerted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kuala_Lumpur"
+  },
+  "pinData": {}
+}
